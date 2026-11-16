@@ -1,7 +1,8 @@
+
 {
   "manifest_version": 3,
   "name": "StudyTrack",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Track study time and save learning notes.",
   "minimum_chrome_version": "109",
   "permissions": [
@@ -15,7 +16,8 @@
   "host_permissions": [
     "https://studytrack-api-6nql.onrender.com/*",
     "http://127.0.0.1:8000/*",
-    "http://localhost:8000/*"
+    "http://localhost:8000/*",
+    "file:///*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -23,7 +25,8 @@
   "content_scripts": [
     {
       "matches": [
-        "<all_urls>"
+        "<all_urls>",
+        "file:///*"
       ],
       "js": [
         "content.js",
