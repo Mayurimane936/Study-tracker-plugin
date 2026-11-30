@@ -15,6 +15,40 @@ import {
 const API_URL = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 const AUTH_KEY = "studytrack_auth";
 
+const PDF_DB_NAME = "studytrack_pdf_library";
+const PDF_DB_STORE = "pdfs";
+function openPdfDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(PDF_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(PDF_DB_STORE)) db.createObjectStore(PDF_DB_STORE, { keyPath: "id" });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("Could not open PDF storage."));
+  });
+}
+async function pdfDbAction(mode, value) {
+  const db = await openPdfDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PDF_DB_STORE, "readwrite");
+    const store = tx.objectStore(PDF_DB_STORE);
+    let request;
+    if (mode === "getAll") request = store.getAll();
+    else if (mode === "get") request = store.get(value);
+    else if (mode === "put") request = store.put(value);
+    else request = store.delete(value);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error("PDF storage operation failed."));
+    tx.oncomplete = () => db.close();
+    tx.onerror = () => { db.close(); reject(tx.error || new Error("PDF storage transaction failed.")); };
+  });
+}
+function pdfBytesLabel(bytes = 0) {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function readLocalArray(key) {
   try {
     const value = JSON.parse(localStorage.getItem(key) || "[]");
@@ -95,6 +129,7 @@ const navigation = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "sessions", label: "Study sessions", icon: Clock3 },
   { id: "notes", label: "My notes", icon: FileText },
+  { id: "pdf-library", label: "PDF Study Library", icon: BookOpen },
   { id: "topics", label: "Topics", icon: FolderOpen },
   { id: "study-sites", label: "Study sites", icon: Globe2 },
   { id: "competition", label: "Competition", icon: Trophy },
@@ -630,6 +665,20 @@ export default function App() {
   const [studySitesError, setStudySitesError] = useState("");
   const [studySiteDraft, setStudySiteDraft] = useState("");
   const [studySiteBusyId, setStudySiteBusyId] = useState(null);
+  const [pdfItems, setPdfItems] = useState([]);
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [pdfUploadBusy, setPdfUploadBusy] = useState(false);
+  const [pdfSearch, setPdfSearch] = useState("");
+  const [pdfTopic, setPdfTopic] = useState("General");
+  const [pdfCategories, setPdfCategories] = useState(() => { try { return JSON.parse(localStorage.getItem("studytrack_pdf_categories") || "[\"General\"]"); } catch { return ["General"]; } });
+  const [pdfCategoryDraft, setPdfCategoryDraft] = useState("");
+  const [activePdfCategory, setActivePdfCategory] = useState(null);
+  const [pdfReader, setPdfReader] = useState(null);
+  const [pdfReaderUrl, setPdfReaderUrl] = useState("");
+  const pdfReadStartRef = useRef(null);
+  const pdfReadSecondsRef = useRef(0);
+  const pdfReadIntervalRef = useRef(null);
+  const pdfActiveRef = useRef(false);
 
   // Keep the selected page synchronized when the account changes.
   useEffect(() => {
@@ -702,6 +751,8 @@ export default function App() {
     setNotifications([]);
     setShowNotificationPanel(false);
     setSelectedRoundWinner(null);
+    if (pdfReaderUrl) URL.revokeObjectURL(pdfReaderUrl);
+    setPdfReader(null); setPdfReaderUrl("");
   };
 
   const loadDashboard = useCallback(async () => {
@@ -1535,10 +1586,120 @@ export default function App() {
     else localStorage.removeItem("studytrack_workspace");
   }
 
+
+  async function loadPdfLibrary() {
+    setPdfLoading(true);
+    try {
+      const rows = await pdfDbAction("getAll");
+      setPdfItems((rows || []).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)));
+    } catch (err) { setError(err.message || "Could not load your PDF library."); }
+    finally { setPdfLoading(false); }
+  }
+
+  useEffect(() => { void loadPdfLibrary(); }, [profile?.id]);
+
+  async function uploadStudyPdf(event) {
+    const files = Array.from(event.target.files || []);
+    event.target.value = "";
+    const file = files[0];
+    if (!file) return;
+    if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
+      setError("Please select a PDF file."); return;
+    }
+    if (file.size > 50 * 1024 * 1024) { setError("PDFs must be 50 MB or smaller."); return; }
+    setPdfUploadBusy(true); setError(""); setNotice("");
+    try {
+      const item = { id: crypto.randomUUID(), ownerId: profile?.id, title: file.name.replace(/\.pdf$/i, ""), filename: file.name, topic: pdfTopic || "General", category: pdfTopic || "General", size: file.size, blob: file, createdAt: Date.now(), updatedAt: Date.now(), totalReadSeconds: 0, lastReadAt: null };
+      await pdfDbAction("put", item);
+      await loadPdfLibrary();
+      setNotice(`“${item.title}” added to your PDF library.`);
+    } catch (err) { setError(err.message || "Could not save this PDF. Your browser storage may be full."); }
+    finally { setPdfUploadBusy(false); }
+  }
+
+
+  function createPdfCategory() {
+    const name = pdfCategoryDraft.trim();
+    if (!name) return;
+    if (pdfCategories.some(c => c.toLowerCase() === name.toLowerCase())) { setNotice("That category already exists."); return; }
+    const next = [...pdfCategories, name];
+    setPdfCategories(next);
+    localStorage.setItem("studytrack_pdf_categories", JSON.stringify(next));
+    setPdfCategoryDraft("");
+    setPdfTopic(name);
+    setNotice(`Category “${name}” created.`);
+  }
+
+  const pdfCategoryCounts = pdfCategories.map(category => ({ category, count: pdfItems.filter(item => (item.category || item.topic || "General") === category).length }));
+  const filteredPdfItems = pdfItems.filter(item => {
+    const category = item.category || item.topic || "General";
+    const matchesCategory = !activePdfCategory || category === activePdfCategory;
+    const matchesSearch = `${item.title} ${item.filename} ${item.topic} ${category}`.toLowerCase().includes(pdfSearch.toLowerCase());
+    return matchesCategory && matchesSearch;
+  });
+
+  async function openStudyPdf(item) {
+    try {
+      const stored = await pdfDbAction("get", item.id);
+      if (!stored?.blob) throw new Error("PDF file not found in local storage.");
+      if (pdfReaderUrl) URL.revokeObjectURL(pdfReaderUrl);
+      const url = URL.createObjectURL(stored.blob);
+      setPdfReaderUrl(url);
+      setPdfReader(stored);
+      pdfReadSecondsRef.current = 0;
+      pdfReadStartRef.current = new Date();
+      pdfActiveRef.current = document.visibilityState === "visible" && document.hasFocus();
+    } catch (err) { setError(err.message || "Could not open this PDF."); }
+  }
+
+  async function finishPdfReading() {
+    if (pdfReadIntervalRef.current) { clearInterval(pdfReadIntervalRef.current); pdfReadIntervalRef.current = null; }
+    const item = pdfReader;
+    const seconds = Math.floor(pdfReadSecondsRef.current);
+    const startedAt = pdfReadStartRef.current;
+    pdfReadSecondsRef.current = 0; pdfReadStartRef.current = null; pdfActiveRef.current = false;
+    setPdfReader(null);
+    if (pdfReaderUrl) { URL.revokeObjectURL(pdfReaderUrl); setPdfReaderUrl(""); }
+    if (!item) return;
+    try {
+      const current = await pdfDbAction("get", item.id);
+      if (current) { current.totalReadSeconds = (current.totalReadSeconds || 0) + seconds; current.lastReadAt = Date.now(); current.updatedAt = Date.now(); await pdfDbAction("put", current); }
+      await loadPdfLibrary();
+      if (seconds >= 60 && startedAt && profile?.token) {
+        const endedAt = new Date();
+        const actualStart = new Date(endedAt.getTime() - seconds * 1000);
+        const response = await apiFetch(profile.token, "/sessions", { method: "POST", body: JSON.stringify({
+          topic: item.topic || "General", domain: "PDF Notes", duration_seconds: seconds,
+          started_at: actualStart.toISOString(), ended_at: endedAt.toISOString(), site_url: null,
+          site_title: `Reading PDF: ${item.title}`, group_id: activeGroupId ? Number(activeGroupId) : null,
+        }) });
+        const result = await response.json().catch(() => ({}));
+        if (response.ok) { setNotice(`Saved ${formatDuration(seconds)} of PDF reading time.`); await loadDashboard(); }
+        else setNotice(`Saved PDF progress locally (${formatDuration(seconds)}). Study time sync failed: ${apiErrorMessage(result.detail, "backend error")}`);
+      } else if (seconds > 0) setNotice(`Saved ${formatDuration(seconds)} of reading progress locally. Sessions under 1 minute aren't sent to the dashboard.`);
+    } catch (err) { setError(err.message || "Couldn't save PDF reading progress."); }
+  }
+
+  useEffect(() => {
+    if (!pdfReader) return undefined;
+    const updateActive = () => { pdfActiveRef.current = document.visibilityState === "visible" && document.hasFocus(); };
+    updateActive();
+    pdfReadIntervalRef.current = window.setInterval(() => { if (pdfActiveRef.current) pdfReadSecondsRef.current += 1; }, 1000);
+    document.addEventListener("visibilitychange", updateActive); window.addEventListener("focus", updateActive); window.addEventListener("blur", updateActive);
+    return () => { if (pdfReadIntervalRef.current) clearInterval(pdfReadIntervalRef.current); document.removeEventListener("visibilitychange", updateActive); window.removeEventListener("focus", updateActive); window.removeEventListener("blur", updateActive); };
+  }, [pdfReader]);
+
+  async function deleteStudyPdf(item) {
+    if (!window.confirm(`Delete “${item.title}” from your PDF library?`)) return;
+    try { await pdfDbAction("delete", item.id); await loadPdfLibrary(); setNotice("PDF deleted from this browser."); }
+    catch (err) { setError(err.message || "Couldn't delete the PDF."); }
+  }
+
   const pageTitles = {
     overview: ["Your study space", "Here's how your learning is going."],
     sessions: ["Study sessions", "Review the time you've spent learning."],
     notes: ["My notes", "Keep your learning and ideas in one place."],
+    "pdf-library": ["PDF Study Library", "Upload your notes, open them in a reader, and track focused reading time."],
     topics: ["Your topics", "Organize your learning by subject."],
     "study-sites": ["Shared study sites", "Suggest websites for your group and review proposals from other members."],
     competition: ["Date-round competition", "Track four weekly rounds and your group’s monthly champion."],
@@ -1876,6 +2037,20 @@ export default function App() {
             </>}
           </section>}
 
+          {activePage === "pdf-library" && <section className="panel page-panel pdf-library-panel">
+            <div className="panel-heading page-panel-heading"><div><h2>{activePdfCategory ? activePdfCategory : "Your study library"}</h2><p>{activePdfCategory ? "Notes and PDFs inside this category." : "Create categories like folders, then keep related notes inside each one."}</p></div><span className="pdf-library-count">{pdfItems.length} file{pdfItems.length === 1 ? "" : "s"}</span></div>
+            <div className="pdf-category-create"><FolderOpen size={19}/><input value={pdfCategoryDraft} onChange={e => setPdfCategoryDraft(e.target.value)} placeholder="Create a category (e.g. Networking, DSA, System Design)" onKeyDown={e => e.key === "Enter" && createPdfCategory()}/><button className="primary-button" onClick={createPdfCategory}><Plus size={15}/> Create category</button></div>
+            <div className="pdf-upload-box">
+              <div className="pdf-upload-icon"><FileText size={24}/></div><div className="pdf-upload-copy"><strong>Add notes PDF</strong><span>Choose the category where this note belongs · PDF up to 50 MB</span></div>
+              <div className="pdf-upload-controls"><select value={pdfTopic} onChange={(e) => setPdfTopic(e.target.value)} aria-label="PDF category">{pdfCategories.map(t => <option key={t} value={t}>{t}</option>)}</select><label className="primary-button pdf-upload-button">{pdfUploadBusy ? <LoaderCircle size={16} className="spin"/> : <Plus size={16}/>} {pdfUploadBusy ? "Uploading…" : "Upload PDF"}<input type="file" accept="application/pdf,.pdf" hidden disabled={pdfUploadBusy} onChange={uploadStudyPdf}/></label></div>
+            </div>
+            {activePdfCategory && <button className="secondary-button pdf-back-button" onClick={() => setActivePdfCategory(null)}>← Back to categories</button>}
+            <SearchBox value={pdfSearch} onChange={setPdfSearch}/>
+            {!activePdfCategory && <div className="pdf-category-grid">{pdfCategoryCounts.map(({category,count}) => <button className="pdf-category-card" key={category} onClick={() => setActivePdfCategory(category)}><div className="pdf-category-icon"><FolderOpen size={24}/></div><div><strong>{category}</strong><small>{count} note{count === 1 ? "" : "s"}</small></div><ArrowUpRight size={17}/></button>)}</div>}
+            {pdfLoading ? <div className="table-loading"><LoaderCircle size={20} className="spin"/> Loading PDF library…</div> : activePdfCategory && filteredPdfItems.length === 0 ? <EmptyState icon={FileText} title="No notes in this category yet" description="Upload a PDF above and assign it to this category. Your notes will appear here."/> : activePdfCategory ? <div className="pdf-library-grid">{filteredPdfItems.map(item => <article className="pdf-library-card" key={item.id}><div className="pdf-card-art"><FileText size={32}/><span>PDF</span></div><div className="pdf-card-content"><h3 title={item.title}>{item.title}</h3><p>{item.category || item.topic || activePdfCategory} · {pdfBytesLabel(item.size)}</p><div className="pdf-reading-progress"><span style={{width: `${Math.min(100, item.totalReadSeconds ? 100 : 0)}%`}}/></div><small>{item.totalReadSeconds ? `${formatDuration(item.totalReadSeconds)} reading time` : "Not read yet"}{item.lastReadAt ? ` · Last opened ${new Date(item.lastReadAt).toLocaleDateString("en-IN")}` : ""}</small><div className="pdf-card-actions"><button className="primary-button" onClick={() => openStudyPdf(item)}><Play size={15}/> Read</button><button className="icon-button pdf-delete-button" onClick={() => deleteStudyPdf(item)} title="Delete PDF"><Trash2 size={16}/></button></div></div></article>)}</div> : null}
+            <div className="pdf-library-note"><ShieldCheck size={16}/><span>PDFs are saved in your browser's IndexedDB storage, not uploaded to the server. They won't automatically appear on another device.</span></div>
+          </section>}
+
           {activePage === "competition" && <>
             {!activeGroupId ? <section className="panel page-panel">
               <EmptyState icon={Users} title="Choose a group workspace" description="Create a group or join with an invite code to view date-round standings and monthly winners." />
@@ -1927,6 +2102,8 @@ export default function App() {
         </div>
       </main>
 
+      {pdfReader && <div className="pdf-reader-backdrop"><section className="pdf-reader" role="dialog" aria-modal="true" aria-label={`PDF reader: ${pdfReader.title}`}><header className="pdf-reader-header"><div className="pdf-reader-title"><FileText size={18}/><div><strong>{pdfReader.title}</strong><small>{pdfReader.topic || "General"} · Reading time {formatDuration(pdfReadSecondsRef.current)}</small></div></div><button type="button" className="secondary-button" onClick={finishPdfReading}><X size={16}/> Close reader</button></header><iframe title={`Read ${pdfReader.title}`} src={pdfReaderUrl} className="pdf-reader-frame"/></section></div>}
+
       {selectedRoundWinner && <div className="winner-celebration-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedRoundWinner(null); }}>
         <section className="winner-celebration-card" role="dialog" aria-modal="true" aria-labelledby="winner-celebration-title">
           <button type="button" className="winner-celebration-close" onClick={() => setSelectedRoundWinner(null)} aria-label="Close celebration"><X size={18} /></button>
@@ -1944,6 +2121,11 @@ export default function App() {
       </div>}
 
       <style>{`
+
+        .pdf-library-count{padding:7px 11px;border-radius:99px;background:#f1effa;color:#6d5ab4;font-size:11px;font-weight:800}
+        .pdf-upload-box{display:flex;align-items:center;gap:13px;flex-wrap:wrap;padding:17px;margin:4px 0 18px;border:1px dashed #d8d2ec;border-radius:16px;background:linear-gradient(120deg,#faf9ff,#fff)}
+        .pdf-upload-icon{width:46px;height:46px;display:grid;place-items:center;border-radius:14px;background:#eeeaff;color:#725bd0}.pdf-upload-copy{display:grid;gap:4px;flex:1;min-width:150px}.pdf-upload-copy strong{font-size:13px;color:var(--text,#29263a)}.pdf-upload-copy span{font-size:11px;color:var(--muted,#858197)}.pdf-upload-controls{display:flex;gap:9px;align-items:center}.pdf-upload-controls select{height:38px;border:1px solid var(--border,#e9e7f1);border-radius:10px;background:white;padding:0 10px;color:var(--text,#29263a);font-size:12px}.pdf-upload-button{position:relative;overflow:hidden;white-space:nowrap}.pdf-category-create{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid var(--border,#e9e7f1);border-radius:13px;margin:4px 0 14px;background:#fff;color:#7765c6}.pdf-category-create input{flex:1;min-width:0;border:0;outline:0;font-size:12px;color:var(--text,#29263a)}.pdf-category-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0}.pdf-category-card{display:flex;align-items:center;gap:12px;text-align:left;padding:14px;border:1px solid var(--border,#e9e7f1);border-radius:14px;background:var(--panel,#fff);color:var(--text,#29263a);cursor:pointer}.pdf-category-card:hover{border-color:#bcb0e8;background:#faf9ff}.pdf-category-card>div:nth-child(2){flex:1;display:grid;gap:4px}.pdf-category-card strong{font-size:13px}.pdf-category-card small{font-size:11px;color:var(--muted,#858197)}.pdf-category-icon{width:42px;height:42px;display:grid;place-items:center;border-radius:12px;background:#f1edff;color:#7560ce}.pdf-back-button{margin:0 0 12px}.pdf-library-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-top:16px}.pdf-library-card{overflow:hidden;border:1px solid var(--border,#e9e7f1);border-radius:16px;background:var(--panel,#fff);transition:transform .2s,box-shadow .2s}.pdf-library-card:hover{transform:translateY(-3px);box-shadow:0 12px 30px #31235b10}.pdf-card-art{height:110px;display:grid;place-items:center;position:relative;background:linear-gradient(135deg,#f1edff,#faf8ff);color:#7560ce}.pdf-card-art span{position:absolute;bottom:12px;right:12px;font-size:9px;font-weight:900;letter-spacing:1px;color:#8c79d2}.pdf-card-content{padding:14px}.pdf-card-content h3{margin:0 0 5px;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text,#29263a)}.pdf-card-content p{margin:0;color:var(--muted,#858197);font-size:11px}.pdf-reading-progress{height:4px;background:#f0edf8;border-radius:99px;margin:13px 0 7px;overflow:hidden}.pdf-reading-progress span{display:block;height:100%;background:#7c67d6;border-radius:99px}.pdf-card-content small{display:block;min-height:16px;color:#9691a6;font-size:10px}.pdf-card-actions{display:flex;gap:8px;margin-top:12px}.pdf-card-actions .primary-button{flex:1;justify-content:center}.pdf-delete-button{border:1px solid #f0d9dc!important;color:#bd4758!important;background:#fff7f7!important}.pdf-library-note{display:flex;align-items:flex-start;gap:8px;margin-top:18px;padding:12px;border-radius:12px;background:#f5f3ff;color:#7163a9;font-size:11px;line-height:1.5}.pdf-library-note svg{flex:0 0 auto}.pdf-reader-backdrop{position:fixed;inset:0;z-index:190;background:#17142bdb;display:grid;place-items:center;padding:18px}.pdf-reader{width:min(1200px,100%);height:min(92vh,900px);display:flex;flex-direction:column;overflow:hidden;background:#fff;border-radius:16px;box-shadow:0 30px 90px #0005}.pdf-reader-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-bottom:1px solid #ece9f3}.pdf-reader-title{display:flex;align-items:center;gap:10px;min-width:0;color:#6f5bc8}.pdf-reader-title>div{min-width:0;display:grid;gap:3px}.pdf-reader-title strong{font-size:13px;color:#302b47;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.pdf-reader-title small{font-size:10px;color:#8c879e}.pdf-reader-frame{border:0;width:100%;height:100%;background:#e9e8ee}.pdf-reader-header .secondary-button{white-space:nowrap}@media(max-width:900px){.pdf-library-grid,.pdf-category-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:600px){.pdf-library-grid,.pdf-category-grid{grid-template-columns:1fr}.pdf-category-create{flex-wrap:wrap}.pdf-category-create input{width:100%;flex-basis:100%}.pdf-upload-controls{width:100%}.pdf-upload-controls select{flex:1}.pdf-reader-backdrop{padding:0}.pdf-reader{height:100vh;border-radius:0}.pdf-reader-header{padding:10px}.pdf-reader-header .secondary-button{padding:8px 10px;font-size:11px}}
+
         .notification-anchor{position:relative}
         .notification-bell{position:relative}
         .notification-bell.has-unread{color:#6d5ce7}
