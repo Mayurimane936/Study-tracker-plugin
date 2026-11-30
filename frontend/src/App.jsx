@@ -74,7 +74,7 @@ function apiFetch(token, path, options = {}) {
   return fetch(`${API_URL}${path}`, {
     ...options,
     headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.body && !(options.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
       ...options.headers,
       Authorization: `Bearer ${token}`,
     },
@@ -670,7 +670,12 @@ export default function App() {
   const [pdfUploadBusy, setPdfUploadBusy] = useState(false);
   const [pdfSearch, setPdfSearch] = useState("");
   const [pdfTopic, setPdfTopic] = useState("General");
-  const [pdfCategories, setPdfCategories] = useState(() => { try { return JSON.parse(localStorage.getItem("studytrack_pdf_categories") || "[\"General\"]"); } catch { return ["General"]; } });
+  const pdfTopicRef = useRef("General");
+  function updatePdfTopic(value) {
+    pdfTopicRef.current = value;
+    setPdfTopic(value);
+  }
+  const [pdfCategories, setPdfCategories] = useState([]);
   const [pdfCategoryDraft, setPdfCategoryDraft] = useState("");
   const [activePdfCategory, setActivePdfCategory] = useState(null);
   const [pdfReader, setPdfReader] = useState(null);
@@ -1588,112 +1593,125 @@ export default function App() {
 
 
   async function loadPdfLibrary() {
+    if (!profile?.token) { setPdfItems([]); setPdfCategories([]); return; }
     setPdfLoading(true);
     try {
-      const rows = await pdfDbAction("getAll");
-      setPdfItems((rows || []).sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)));
+      const [notesResponse, categoriesResponse] = await Promise.all([apiFetch(profile.token, "/pdf/notes"), apiFetch(profile.token, "/pdf/categories")]);
+      if (!notesResponse.ok || !categoriesResponse.ok) throw new Error("Could not load server PDF library.");
+      const notes = await notesResponse.json(); const categories = await categoriesResponse.json();
+      setPdfItems(notes); setPdfCategories(categories.map(c => c.name));
+      // One-time migration of legacy browser PDFs. Successful uploads are removed from IndexedDB.
+      const localRows = await pdfDbAction("getAll").catch(() => []);
+      for (const old of localRows || []) {
+        if (!old?.blob) continue;
+        let cat = categories.find(c => c.name.toLowerCase() === (old.category || old.topic || "General").toLowerCase());
+        if (!cat) { const fd = new FormData(); fd.append("name", old.category || old.topic || "General"); const cr = await apiFetch(profile.token, "/pdf/categories", { method: "POST", body: fd }); if (cr.ok) { cat = await cr.json(); categories.push(cat); } }
+        if (!cat) continue;
+        const fd = new FormData(); fd.append("file", old.blob, old.filename || `${old.title || "note"}.pdf`); fd.append("category_id", String(cat.id));
+        const ur = await apiFetch(profile.token, "/pdf/notes", { method: "POST", body: fd });
+        if (ur.ok) await pdfDbAction("delete", old.id);
+      }
+      if (localRows?.length) { const rr = await apiFetch(profile.token, "/pdf/notes"); if (rr.ok) setPdfItems(await rr.json()); const cc = await apiFetch(profile.token, "/pdf/categories"); if (cc.ok) setPdfCategories((await cc.json()).map(c => c.name)); }
     } catch (err) { setError(err.message || "Could not load your PDF library."); }
     finally { setPdfLoading(false); }
   }
-
-  useEffect(() => { void loadPdfLibrary(); }, [profile?.id]);
+  useEffect(() => { void loadPdfLibrary(); }, [profile?.id, profile?.token]);
 
   async function uploadStudyPdf(event) {
-    const files = Array.from(event.target.files || []);
+    const file = event.target.files?.[0];
     event.target.value = "";
-    const file = files[0];
     if (!file) return;
+
     if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
-      setError("Please select a PDF file."); return;
+      setError("Please select a PDF file.");
+      return;
     }
-    if (file.size > 50 * 1024 * 1024) { setError("PDFs must be 50 MB or smaller."); return; }
-    setPdfUploadBusy(true); setError(""); setNotice("");
+    if (file.size > 50 * 1024 * 1024) {
+      setError("PDFs must be 50 MB or smaller.");
+      return;
+    }
+    if (!profile?.token) {
+      setError("Please log in to upload PDFs.");
+      return;
+    }
+
+    // Capture the latest selection immediately. The ref avoids stale state
+    // when a file-picker interaction happens before React finishes rendering.
+    const selectedCategory = activePdfCategory;
+    if (!selectedCategory) {
+      setError("Please select a category card before uploading a PDF.");
+      return;
+    }
+    setPdfUploadBusy(true);
+    setError("");
+    setNotice("");
+
     try {
-      const item = { id: crypto.randomUUID(), ownerId: profile?.id, title: file.name.replace(/\.pdf$/i, ""), filename: file.name, topic: pdfTopic || "General", category: pdfTopic || "General", size: file.size, blob: file, createdAt: Date.now(), updatedAt: Date.now(), totalReadSeconds: 0, lastReadAt: null };
-      await pdfDbAction("put", item);
+      const categoriesResponse = await apiFetch(profile.token, "/pdf/categories");
+      if (!categoriesResponse.ok) throw new Error("Could not load PDF categories.");
+      const categories = await categoriesResponse.json();
+
+      let category = categories.find(
+        c => c.name.toLowerCase() === selectedCategory.toLowerCase()
+      );
+
+      if (!category) {
+        const categoryForm = new FormData();
+        categoryForm.append("name", selectedCategory);
+        const createResponse = await apiFetch(profile.token, "/pdf/categories", {
+          method: "POST",
+          body: categoryForm,
+        });
+        if (!createResponse.ok) throw new Error("Could not create selected category.");
+        category = await createResponse.json();
+      }
+
+      const uploadForm = new FormData();
+      uploadForm.append("file", file);
+      uploadForm.append("category_id", String(category.id));
+
+      const uploadResponse = await apiFetch(profile.token, "/pdf/notes", {
+        method: "POST",
+        body: uploadForm,
+      });
+      if (!uploadResponse.ok) {
+        const data = await uploadResponse.json().catch(() => ({}));
+        throw new Error(data.detail || "PDF upload failed.");
+      }
+
       await loadPdfLibrary();
-      setNotice(`“${item.title}” added to your PDF library.`);
-    } catch (err) { setError(err.message || "Could not save this PDF. Your browser storage may be full."); }
-    finally { setPdfUploadBusy(false); }
+      setNotice(`“${file.name.replace(/\.pdf$/i, "")}” uploaded to “${selectedCategory}”.`);
+    } catch (err) {
+      setError(err.message || "Could not upload PDF.");
+    } finally {
+      setPdfUploadBusy(false);
+    }
   }
 
-
-  function createPdfCategory() {
-    const name = pdfCategoryDraft.trim();
-    if (!name) return;
+  async function createPdfCategory() {
+    const name = pdfCategoryDraft.trim(); if (!name) return;
     if (pdfCategories.some(c => c.toLowerCase() === name.toLowerCase())) { setNotice("That category already exists."); return; }
-    const next = [...pdfCategories, name];
-    setPdfCategories(next);
-    localStorage.setItem("studytrack_pdf_categories", JSON.stringify(next));
-    setPdfCategoryDraft("");
-    setPdfTopic(name);
-    setNotice(`Category “${name}” created.`);
+    if (!profile?.token) { setError("Please log in first."); return; }
+    try { const fd = new FormData(); fd.append("name", name); const response = await apiFetch(profile.token, "/pdf/categories", { method: "POST", body: fd }); if (!response.ok) throw new Error("Could not create category."); await loadPdfLibrary(); updatePdfTopic(name); setPdfCategoryDraft(""); setNotice(`Category “${name}” created on server.`); } catch (err) { setError(err.message); }
   }
 
-  const pdfCategoryCounts = pdfCategories.map(category => ({ category, count: pdfItems.filter(item => (item.category || item.topic || "General") === category).length }));
-  const filteredPdfItems = pdfItems.filter(item => {
-    const category = item.category || item.topic || "General";
-    const matchesCategory = !activePdfCategory || category === activePdfCategory;
-    const matchesSearch = `${item.title} ${item.filename} ${item.topic} ${category}`.toLowerCase().includes(pdfSearch.toLowerCase());
-    return matchesCategory && matchesSearch;
-  });
+  const pdfCategoryCounts = pdfCategories.map(category => ({ category, count: pdfItems.filter(item => item.category === category).length }));
+  const filteredPdfItems = pdfItems.filter(item => { const category=item.category || "General"; return (!activePdfCategory || category === activePdfCategory) && `${item.title} ${item.filename} ${category}`.toLowerCase().includes(pdfSearch.toLowerCase()); });
 
   async function openStudyPdf(item) {
-    try {
-      const stored = await pdfDbAction("get", item.id);
-      if (!stored?.blob) throw new Error("PDF file not found in local storage.");
-      if (pdfReaderUrl) URL.revokeObjectURL(pdfReaderUrl);
-      const url = URL.createObjectURL(stored.blob);
-      setPdfReaderUrl(url);
-      setPdfReader(stored);
-      pdfReadSecondsRef.current = 0;
-      pdfReadStartRef.current = new Date();
-      pdfActiveRef.current = document.visibilityState === "visible" && document.hasFocus();
-    } catch (err) { setError(err.message || "Could not open this PDF."); }
+    try { const response = await apiFetch(profile.token, `/pdf/notes/${item.id}/file`); if (!response.ok) throw new Error("Could not download PDF from server."); const blob = await response.blob(); if (pdfReaderUrl) URL.revokeObjectURL(pdfReaderUrl); const url=URL.createObjectURL(blob); setPdfReaderUrl(url); setPdfReader(item); pdfReadSecondsRef.current=0; pdfReadStartRef.current=new Date(); pdfActiveRef.current=document.visibilityState === "visible" && document.hasFocus(); } catch(err) { setError(err.message || "Could not open PDF."); }
   }
 
   async function finishPdfReading() {
-    if (pdfReadIntervalRef.current) { clearInterval(pdfReadIntervalRef.current); pdfReadIntervalRef.current = null; }
-    const item = pdfReader;
-    const seconds = Math.floor(pdfReadSecondsRef.current);
-    const startedAt = pdfReadStartRef.current;
-    pdfReadSecondsRef.current = 0; pdfReadStartRef.current = null; pdfActiveRef.current = false;
-    setPdfReader(null);
-    if (pdfReaderUrl) { URL.revokeObjectURL(pdfReaderUrl); setPdfReaderUrl(""); }
-    if (!item) return;
-    try {
-      const current = await pdfDbAction("get", item.id);
-      if (current) { current.totalReadSeconds = (current.totalReadSeconds || 0) + seconds; current.lastReadAt = Date.now(); current.updatedAt = Date.now(); await pdfDbAction("put", current); }
-      await loadPdfLibrary();
-      if (seconds >= 60 && startedAt && profile?.token) {
-        const endedAt = new Date();
-        const actualStart = new Date(endedAt.getTime() - seconds * 1000);
-        const response = await apiFetch(profile.token, "/sessions", { method: "POST", body: JSON.stringify({
-          topic: item.topic || "General", domain: "PDF Notes", duration_seconds: seconds,
-          started_at: actualStart.toISOString(), ended_at: endedAt.toISOString(), site_url: null,
-          site_title: `Reading PDF: ${item.title}`, group_id: activeGroupId ? Number(activeGroupId) : null,
-        }) });
-        const result = await response.json().catch(() => ({}));
-        if (response.ok) { setNotice(`Saved ${formatDuration(seconds)} of PDF reading time.`); await loadDashboard(); }
-        else setNotice(`Saved PDF progress locally (${formatDuration(seconds)}). Study time sync failed: ${apiErrorMessage(result.detail, "backend error")}`);
-      } else if (seconds > 0) setNotice(`Saved ${formatDuration(seconds)} of reading progress locally. Sessions under 1 minute aren't sent to the dashboard.`);
-    } catch (err) { setError(err.message || "Couldn't save PDF reading progress."); }
+    if (pdfReadIntervalRef.current) { clearInterval(pdfReadIntervalRef.current); pdfReadIntervalRef.current=null; }
+    const item=pdfReader; const seconds=Math.floor(pdfReadSecondsRef.current); const startedAt=pdfReadStartRef.current; pdfReadSecondsRef.current=0; pdfReadStartRef.current=null; pdfActiveRef.current=false; setPdfReader(null); if(pdfReaderUrl){URL.revokeObjectURL(pdfReaderUrl);setPdfReaderUrl("");} if(!item)return;
+    try { const total=(item.totalReadSeconds||0)+seconds; const fd=new FormData(); fd.append("total_read_seconds", String(total)); const response=await apiFetch(profile.token, `/pdf/notes/${item.id}/progress`, {method:"PATCH",body:fd}); if(!response.ok) throw new Error("Could not save reading progress."); await loadPdfLibrary();
+      if(seconds>=60 && startedAt && profile?.token){ const endedAt=new Date(); const actualStart=new Date(endedAt.getTime()-seconds*1000); const session=await apiFetch(profile.token,"/sessions",{method:"POST",body:JSON.stringify({topic:item.category||"General",domain:"PDF Notes",duration_seconds:seconds,started_at:actualStart.toISOString(),ended_at:endedAt.toISOString(),site_url:null,site_title:`Reading PDF: ${item.title}`,group_id:activeGroupId?Number(activeGroupId):null})}); if(session.ok){setNotice(`Saved ${formatDuration(seconds)} of PDF reading time.`);await loadDashboard();} else setNotice("PDF progress saved; dashboard session sync failed."); } else if(seconds>0)setNotice(`Saved ${formatDuration(seconds)} reading progress. Sessions under 1 minute aren't sent to dashboard.`);
+    } catch(err){setError(err.message||"Couldn't save reading progress.");}
   }
+  useEffect(() => { if(!pdfReader)return undefined; const updateActive=()=>{pdfActiveRef.current=document.visibilityState==="visible"&&document.hasFocus();}; updateActive(); pdfReadIntervalRef.current=window.setInterval(()=>{if(pdfActiveRef.current)pdfReadSecondsRef.current+=1;},1000); document.addEventListener("visibilitychange",updateActive);window.addEventListener("focus",updateActive);window.addEventListener("blur",updateActive);return()=>{if(pdfReadIntervalRef.current)clearInterval(pdfReadIntervalRef.current);document.removeEventListener("visibilitychange",updateActive);window.removeEventListener("focus",updateActive);window.removeEventListener("blur",updateActive);};},[pdfReader]);
 
-  useEffect(() => {
-    if (!pdfReader) return undefined;
-    const updateActive = () => { pdfActiveRef.current = document.visibilityState === "visible" && document.hasFocus(); };
-    updateActive();
-    pdfReadIntervalRef.current = window.setInterval(() => { if (pdfActiveRef.current) pdfReadSecondsRef.current += 1; }, 1000);
-    document.addEventListener("visibilitychange", updateActive); window.addEventListener("focus", updateActive); window.addEventListener("blur", updateActive);
-    return () => { if (pdfReadIntervalRef.current) clearInterval(pdfReadIntervalRef.current); document.removeEventListener("visibilitychange", updateActive); window.removeEventListener("focus", updateActive); window.removeEventListener("blur", updateActive); };
-  }, [pdfReader]);
-
-  async function deleteStudyPdf(item) {
-    if (!window.confirm(`Delete “${item.title}” from your PDF library?`)) return;
-    try { await pdfDbAction("delete", item.id); await loadPdfLibrary(); setNotice("PDF deleted from this browser."); }
-    catch (err) { setError(err.message || "Couldn't delete the PDF."); }
-  }
+  async function deleteStudyPdf(item) { if(!window.confirm(`Delete “${item.title}” from your PDF library?`))return; try{const response=await apiFetch(profile.token,`/pdf/notes/${item.id}`,{method:"DELETE"});if(!response.ok)throw new Error("Could not delete PDF.");await loadPdfLibrary();setNotice("PDF deleted from server.");}catch(err){setError(err.message||"Couldn't delete PDF.");}}
 
   const pageTitles = {
     overview: ["Your study space", "Here's how your learning is going."],
@@ -2040,15 +2058,15 @@ export default function App() {
           {activePage === "pdf-library" && <section className="panel page-panel pdf-library-panel">
             <div className="panel-heading page-panel-heading"><div><h2>{activePdfCategory ? activePdfCategory : "Your study library"}</h2><p>{activePdfCategory ? "Notes and PDFs inside this category." : "Create categories like folders, then keep related notes inside each one."}</p></div><span className="pdf-library-count">{pdfItems.length} file{pdfItems.length === 1 ? "" : "s"}</span></div>
             <div className="pdf-category-create"><FolderOpen size={19}/><input value={pdfCategoryDraft} onChange={e => setPdfCategoryDraft(e.target.value)} placeholder="Create a category (e.g. Networking, DSA, System Design)" onKeyDown={e => e.key === "Enter" && createPdfCategory()}/><button className="primary-button" onClick={createPdfCategory}><Plus size={15}/> Create category</button></div>
-            <div className="pdf-upload-box">
-              <div className="pdf-upload-icon"><FileText size={24}/></div><div className="pdf-upload-copy"><strong>Add notes PDF</strong><span>Choose the category where this note belongs · PDF up to 50 MB</span></div>
-              <div className="pdf-upload-controls"><select value={pdfTopic} onChange={(e) => setPdfTopic(e.target.value)} aria-label="PDF category">{pdfCategories.map(t => <option key={t} value={t}>{t}</option>)}</select><label className="primary-button pdf-upload-button">{pdfUploadBusy ? <LoaderCircle size={16} className="spin"/> : <Plus size={16}/>} {pdfUploadBusy ? "Uploading…" : "Upload PDF"}<input type="file" accept="application/pdf,.pdf" hidden disabled={pdfUploadBusy} onChange={uploadStudyPdf}/></label></div>
-            </div>
             {activePdfCategory && <button className="secondary-button pdf-back-button" onClick={() => setActivePdfCategory(null)}>← Back to categories</button>}
             <SearchBox value={pdfSearch} onChange={setPdfSearch}/>
             {!activePdfCategory && <div className="pdf-category-grid">{pdfCategoryCounts.map(({category,count}) => <button className="pdf-category-card" key={category} onClick={() => setActivePdfCategory(category)}><div className="pdf-category-icon"><FolderOpen size={24}/></div><div><strong>{category}</strong><small>{count} note{count === 1 ? "" : "s"}</small></div><ArrowUpRight size={17}/></button>)}</div>}
+            {activePdfCategory && <div className="pdf-upload-box">
+              <div className="pdf-upload-icon"><FileText size={24}/></div><div className="pdf-upload-copy"><strong>Upload PDF to “{activePdfCategory}”</strong><span>The selected category card determines where your PDF is saved · PDF up to 50 MB</span></div>
+              <div className="pdf-upload-controls"><label className="primary-button pdf-upload-button">{pdfUploadBusy ? <LoaderCircle size={16} className="spin"/> : <Plus size={16}/>} {pdfUploadBusy ? "Uploading…" : "Upload PDF"}<input type="file" accept="application/pdf,.pdf" hidden disabled={pdfUploadBusy} onChange={uploadStudyPdf}/></label></div>
+            </div>}
             {pdfLoading ? <div className="table-loading"><LoaderCircle size={20} className="spin"/> Loading PDF library…</div> : activePdfCategory && filteredPdfItems.length === 0 ? <EmptyState icon={FileText} title="No notes in this category yet" description="Upload a PDF above and assign it to this category. Your notes will appear here."/> : activePdfCategory ? <div className="pdf-library-grid">{filteredPdfItems.map(item => <article className="pdf-library-card" key={item.id}><div className="pdf-card-art"><FileText size={32}/><span>PDF</span></div><div className="pdf-card-content"><h3 title={item.title}>{item.title}</h3><p>{item.category || item.topic || activePdfCategory} · {pdfBytesLabel(item.size)}</p><div className="pdf-reading-progress"><span style={{width: `${Math.min(100, item.totalReadSeconds ? 100 : 0)}%`}}/></div><small>{item.totalReadSeconds ? `${formatDuration(item.totalReadSeconds)} reading time` : "Not read yet"}{item.lastReadAt ? ` · Last opened ${new Date(item.lastReadAt).toLocaleDateString("en-IN")}` : ""}</small><div className="pdf-card-actions"><button className="primary-button" onClick={() => openStudyPdf(item)}><Play size={15}/> Read</button><button className="icon-button pdf-delete-button" onClick={() => deleteStudyPdf(item)} title="Delete PDF"><Trash2 size={16}/></button></div></div></article>)}</div> : null}
-            <div className="pdf-library-note"><ShieldCheck size={16}/><span>PDFs are saved in your browser's IndexedDB storage, not uploaded to the server. They won't automatically appear on another device.</span></div>
+            <div className="pdf-library-note"><ShieldCheck size={16}/><span>PDFs and categories are stored on your StudyTrack server and available wherever you log in.</span></div>
           </section>}
 
           {activePage === "competition" && <>

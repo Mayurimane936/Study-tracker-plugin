@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Depends, HTTPException, Header, Query
+from fastapi import FastAPI, Depends, HTTPException, Header, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, EmailStr
 
@@ -34,6 +34,7 @@ from sqlalchemy import (
     select,
     text,
 )
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -585,8 +586,37 @@ class CompetitionRoundWinner(Base):
     )
 
 
-# Creates any new tables, including st_group_study_sites.
+
+class PdfCategory(Base):
+    __tablename__ = "st_pdf_categories"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("st_users.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    __table_args__ = (UniqueConstraint("user_id", "name", name="uq_pdf_category_user_name"),)
+
+class PdfNote(Base):
+    __tablename__ = "st_pdf_notes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("st_users.id", ondelete="CASCADE"), index=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("st_pdf_categories.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    stored_filename: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    total_read_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+# Creates any new tables, including PDF library tables.
 Base.metadata.create_all(engine)
+
+
+PDF_STORAGE_DIR = os.getenv("STUDYTRACK_PDF_DIR", os.path.join(os.path.dirname(__file__), "storage", "pdfs"))
+os.makedirs(PDF_STORAGE_DIR, exist_ok=True)
+PDF_MAX_BYTES = 50 * 1024 * 1024
 
 # Add the enabled flag to existing installations without requiring a manual
 # database reset. PostgreSQL supports ADD COLUMN IF NOT EXISTS.
@@ -2298,12 +2328,6 @@ def session_json(session: StudySession):
         "site_url": session.site_url,
         "site_title": session.site_title,
         "group_id": session.group_id,
-        # Only sessions entered through the dashboard's manual form have
-        # neither a sync source ID nor a website URL.
-        "is_manual": (
-            session.source_session_id is None
-            and session.site_url is None
-        ),
     }
 
 
@@ -2379,7 +2403,6 @@ def create_session(
     return session_json(session)
 
 
-
 @app.post("/sessions/website-sync")
 def website_sync(
     items: list[WebsiteSyncItem],
@@ -2389,142 +2412,116 @@ def website_sync(
     saved = 0
     expired = 0
     unapproved = 0
-    duplicates = 0
 
-    try:
-        for item in items:
-            workspace_group(
-                item.group_id,
-                user,
-                db,
+    for item in items:
+        workspace_group(
+            item.group_id,
+            user,
+            db,
+        )
+
+        existing = db.scalar(
+            select(StudySession).where(
+                StudySession.source_session_id == item.id
             )
+        )
 
-            existing = db.scalar(
-                select(StudySession).where(
-                    StudySession.source_session_id == item.id
-                )
-            )
-
-            if existing:
-                if existing.user_id != user.id:
-                    continue
-
-                duplicates += 1
+        if existing:
+            # Never allow one user's sync to overwrite another user's session.
+            if existing.user_id != user.id:
                 continue
 
-            try:
-                host = normalize_study_domain(item.domain)
-            except HTTPException:
-                continue
+            continue
 
-            started = aware_datetime(item.startedAt)
-            ended = aware_datetime(item.endedAt)
+        try:
+            host = normalize_study_domain(item.domain)
+        except HTTPException:
+            continue
 
-            if ended < started:
-                continue
+        started = aware_datetime(item.startedAt)
+        ended = aware_datetime(item.endedAt)
 
-            if item.group_id is not None:
-                candidate_sites = db.scalars(
-                    select(GroupStudySite).where(
-                        GroupStudySite.group_id == item.group_id,
-                        GroupStudySite.status == "approved",
-                        (
-                            GroupStudySite.enabled.is_(True)
-                            |
-                            (
-                                GroupStudySite.paused_at.is_not(None)
-                                & (GroupStudySite.paused_at > started)
-                            )
-                            |
-                            (
-                                GroupStudySite.deleted_at.is_not(None)
-                                & (GroupStudySite.deleted_at > started)
-                            )
-                        ),
-                    )
-                ).all()
+        if ended < started:
+            continue
 
-                approved_site = next(
+        # Group tracking requires an approved site. If a site was paused or
+        # deleted after a session began, accept only the portion up to that
+        # action time so already-earned study time is not lost.
+        if item.group_id is not None:
+            approved_site = db.scalar(
+                select(GroupStudySite).where(
+                    GroupStudySite.group_id == item.group_id,
+                    GroupStudySite.status == "approved",
                     (
-                        site
-                        for site in candidate_sites
-                        if (
-                            host == site.domain
-                            or host.endswith("." + site.domain)
+                        (GroupStudySite.domain == host)
+                        | host.endswith("." + GroupStudySite.domain)
+                    ),
+                    (
+                        GroupStudySite.enabled.is_(True)
+                        | (
+                            GroupStudySite.paused_at.is_not(None)
+                            & (GroupStudySite.paused_at > started)
+                        )
+                        | (
+                            GroupStudySite.deleted_at.is_not(None)
+                            & (GroupStudySite.deleted_at > started)
                         )
                     ),
-                    None,
                 )
-
-                if approved_site is None:
-                    unapproved += 1
-                    continue
-
-                stop_at = None
-
-                if approved_site.deleted_at is not None:
-                    stop_at = approved_site.deleted_at
-                elif not approved_site.enabled:
-                    stop_at = approved_site.paused_at
-
-                if stop_at is not None and ended > stop_at:
-                    ended = stop_at
-
-            if ended < started:
-                continue
-
-            retention_cutoff = (
-                datetime.now(timezone.utc)
-                - timedelta(days=SESSION_RETENTION_DAYS)
             )
 
-            if ended < retention_cutoff:
-                expired += 1
+            if approved_site is None:
+                unapproved += 1
                 continue
 
-            duration = min(
-                max(0, int(item.durationSeconds)),
-                max(
-                    0,
-                    int((ended - started).total_seconds()),
-                ),
-            )
+            stop_at = None
+            if approved_site.deleted_at is not None:
+                stop_at = approved_site.deleted_at
+            elif not approved_site.enabled:
+                stop_at = approved_site.paused_at
 
-            if duration <= 0:
-                continue
+            if stop_at is not None and ended > stop_at:
+                ended = stop_at
 
-            session = StudySession(
-                user_id=user.id,
-                group_id=item.group_id,
-                topic=item.subject.strip() or "General",
-                domain=host,
-                duration_seconds=duration,
-                started_at=started,
-                ended_at=ended,
-                site_url="https://" + host,
-                site_title=item.title or host,
-                source_session_id=item.id,
-            )
+        if ended < started:
+            continue
 
-            db.add(session)
-            saved += 1
-
-        db.commit()
-
-        return {
-            "saved": saved,
-            "expired": expired,
-            "unapproved": unapproved,
-            "duplicates": duplicates,
-        }
-
-    except Exception:
-        db.rollback()
-        logger.exception("Website session sync failed")
-        raise HTTPException(
-            status_code=500,
-            detail="Website session sync failed. Check backend logs.",
+        retention_cutoff = (
+            datetime.now(timezone.utc)
+            - timedelta(days=SESSION_RETENTION_DAYS)
         )
+
+        if ended < retention_cutoff:
+            expired += 1
+            continue
+
+        session = StudySession(
+            user_id=user.id,
+            group_id=item.group_id,
+            topic=item.subject.strip() or "General",
+            domain=host,
+            duration_seconds=min(
+                max(0, int(item.durationSeconds)),
+                max(0, int((ended - started).total_seconds())),
+            ),
+            started_at=started,
+            ended_at=ended,
+            site_url="https://" + host,
+            site_title=item.title or host,
+            source_session_id=item.id,
+        )
+
+        db.add(session)
+        saved += 1
+
+    db.commit()
+
+    return {
+        "saved": saved,
+        "expired": expired,
+        "unapproved": unapproved,
+    }
+
 
 @app.get("/sessions")
 def list_sessions(
@@ -2558,43 +2555,6 @@ def list_sessions(
         session_json(session)
         for session in db.scalars(query).all()
     ]
-
-
-@app.delete("/sessions/{session_id}")
-def delete_manual_session(
-    session_id: int,
-    user: User = Depends(current_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Delete only a manually entered dashboard session.
-
-    Website-tracked sessions and extension-synced sessions have a source
-    session ID and/or a website URL, so they cannot be deleted through
-    this endpoint.
-    """
-    session = db.scalar(
-        select(StudySession).where(
-            StudySession.id == session_id,
-            StudySession.user_id == user.id,
-            StudySession.source_session_id.is_(None),
-            StudySession.site_url.is_(None),
-        )
-    )
-
-    if session is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Manual study session not found or cannot be deleted.",
-        )
-
-    db.delete(session)
-    db.commit()
-
-    return {
-        "success": True,
-        "deleted_session_id": session_id,
-    }
 
 
 # ============================================================
@@ -3054,13 +3014,12 @@ def group_activity_today(
         member["sessions_count"] += 1
         total_seconds += seconds
 
-        # Aggregate by topic name only. Multiple short sessions, domains, or
-        # browser visits for the same topic become one combined daily total.
-        topic_key = topic_name.casefold()
+        topic_key = (topic_name, domain_name)
         topic = member["topics"].setdefault(
             topic_key,
             {
                 "topic": topic_name,
+                "domain": domain_name,
                 "total_seconds": 0,
                 "sessions_count": 0,
             },
@@ -3085,7 +3044,7 @@ def group_activity_today(
     for member in members.values():
         topic_list = sorted(
             member["topics"].values(),
-            key=lambda item: (-item["total_seconds"], item["topic"].lower()),
+            key=lambda item: (-item["total_seconds"], item["topic"].lower(), item["domain"].lower()),
         )
         member["topics"] = topic_list
         member_list.append(member)
@@ -3353,3 +3312,93 @@ def cleanup_old_sessions(
         ),
         "retention_days": SESSION_RETENTION_DAYS,
     }
+
+# ============================================================
+# SERVER-SIDE PDF STUDY LIBRARY
+# ============================================================
+
+def pdf_category_payload(row: PdfCategory, db: Session):
+    count = db.query(PdfNote).filter(PdfNote.category_id == row.id).count()
+    return {"id": row.id, "name": row.name, "note_count": count, "created_at": row.created_at.isoformat() if row.created_at else None}
+
+def pdf_note_payload(row: PdfNote, category: PdfCategory):
+    return {"id": row.id, "category_id": row.category_id, "category": category.name, "title": row.title, "filename": row.filename, "size": row.size_bytes, "totalReadSeconds": row.total_read_seconds or 0, "lastReadAt": row.last_read_at.isoformat() if row.last_read_at else None, "createdAt": row.created_at.isoformat() if row.created_at else None, "updatedAt": row.updated_at.isoformat() if row.updated_at else None}
+
+@app.get("/pdf/categories")
+def list_pdf_categories(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.query(PdfCategory).filter(PdfCategory.user_id == user.id).order_by(PdfCategory.name.asc()).all()
+    return [pdf_category_payload(row, db) for row in rows]
+
+@app.post("/pdf/categories")
+def create_pdf_category(name: str = Form(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
+    name = name.strip()
+    if not name or len(name) > 120: raise HTTPException(400, "Category name must be between 1 and 120 characters.")
+    existing = db.query(PdfCategory).filter(PdfCategory.user_id == user.id, func.lower(PdfCategory.name) == name.lower()).first()
+    if existing: return pdf_category_payload(existing, db)
+    row = PdfCategory(user_id=user.id, name=name); db.add(row); db.commit(); db.refresh(row)
+    return pdf_category_payload(row, db)
+
+@app.delete("/pdf/categories/{category_id}")
+def delete_pdf_category(category_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row = db.query(PdfCategory).filter(PdfCategory.id == category_id, PdfCategory.user_id == user.id).first()
+    if not row: raise HTTPException(404, "Category not found.")
+    notes = db.query(PdfNote).filter(PdfNote.category_id == row.id).all()
+    for note in notes:
+        path = os.path.join(PDF_STORAGE_DIR, note.stored_filename)
+        if os.path.exists(path): os.remove(path)
+    db.delete(row); db.commit(); return {"ok": True}
+
+@app.get("/pdf/notes")
+def list_pdf_notes(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.query(PdfNote).filter(PdfNote.user_id == user.id).order_by(PdfNote.updated_at.desc()).all()
+    result=[]
+    for row in rows:
+        category = db.query(PdfCategory).filter(PdfCategory.id == row.category_id, PdfCategory.user_id == user.id).first()
+        if category: result.append(pdf_note_payload(row, category))
+    return result
+
+@app.post("/pdf/notes")
+async def upload_pdf_note(file: UploadFile = File(...), category_id: int = Form(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
+    category = db.query(PdfCategory).filter(PdfCategory.id == category_id, PdfCategory.user_id == user.id).first()
+    if not category: raise HTTPException(404, "Category not found.")
+    filename = os.path.basename(file.filename or "note.pdf")
+    if not filename.lower().endswith(".pdf") or (file.content_type not in ("application/pdf", "application/octet-stream")): raise HTTPException(400, "Please upload a PDF file.")
+    stored = secrets.token_hex(20) + ".pdf"; path = os.path.join(PDF_STORAGE_DIR, stored); size=0
+    try:
+        with open(path, "wb") as out:
+            while True:
+                chunk = await file.read(1024*1024)
+                if not chunk: break
+                size += len(chunk)
+                if size > PDF_MAX_BYTES: raise HTTPException(413, "PDFs must be 50 MB or smaller.")
+                out.write(chunk)
+        row=PdfNote(user_id=user.id, category_id=category.id, title=os.path.splitext(filename)[0], filename=filename, stored_filename=stored, size_bytes=size)
+        db.add(row); db.commit(); db.refresh(row); return pdf_note_payload(row, category)
+    except Exception:
+        if os.path.exists(path): os.remove(path)
+        raise
+    finally: await file.close()
+
+@app.get("/pdf/notes/{note_id}/file")
+def get_pdf_note_file(note_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row=db.query(PdfNote).filter(PdfNote.id == note_id, PdfNote.user_id == user.id).first()
+    if not row: raise HTTPException(404, "PDF not found.")
+    path=os.path.join(PDF_STORAGE_DIR, row.stored_filename)
+    if not os.path.isfile(path): raise HTTPException(404, "PDF file is missing from server storage.")
+    return FileResponse(path, media_type="application/pdf", filename=row.filename, content_disposition_type="inline")
+
+@app.patch("/pdf/notes/{note_id}/progress")
+def update_pdf_progress(note_id: int, total_read_seconds: int = Form(...), user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row=db.query(PdfNote).filter(PdfNote.id == note_id, PdfNote.user_id == user.id).first()
+    if not row: raise HTTPException(404, "PDF not found.")
+    row.total_read_seconds=max(0, int(total_read_seconds)); row.last_read_at=datetime.now(timezone.utc); db.commit(); db.refresh(row)
+    category=db.query(PdfCategory).filter(PdfCategory.id == row.category_id).first(); return pdf_note_payload(row, category)
+
+@app.delete("/pdf/notes/{note_id}")
+def delete_pdf_note(note_id: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row=db.query(PdfNote).filter(PdfNote.id == note_id, PdfNote.user_id == user.id).first()
+    if not row: raise HTTPException(404, "PDF not found.")
+    path=os.path.join(PDF_STORAGE_DIR, row.stored_filename)
+    if os.path.exists(path): os.remove(path)
+    db.delete(row); db.commit(); return {"ok": True}
+
